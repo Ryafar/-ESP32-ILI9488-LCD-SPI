@@ -1,0 +1,17 @@
+# CREDENTIALS
+main/config/credentials.h
+
+# vscode
+.vscode/
+
+# Build output
+build/
+
+# Python
+.venv/
+
+# Others
+sdkconfig*
+.devcontainer/
+
+
