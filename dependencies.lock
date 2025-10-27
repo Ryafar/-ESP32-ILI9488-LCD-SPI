@@ -1,0 +1,20 @@
+dependencies:
+  atanisoft/esp_lcd_ili9488:
+    component_hash: 7d649c3d78204fe27d398775c2f26362b010a13fb34580aedeed6e77e8d2074a
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4.2'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.0.11
+  idf:
+    source:
+      type: idf
+    version: 5.4.1
+direct_dependencies:
+- atanisoft/esp_lcd_ili9488
+manifest_hash: 91a0b0a86db441bc471739d7894ad972a51bbbd211fd1969d5a97a63d63cf0f5
+target: esp32s3
+version: 2.0.0

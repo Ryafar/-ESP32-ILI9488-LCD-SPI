@@ -1,0 +1,3 @@
+## IDF Component Manager Manifest File
+dependencies:
+  atanisoft/esp_lcd_ili9488: "^1.0.11"
