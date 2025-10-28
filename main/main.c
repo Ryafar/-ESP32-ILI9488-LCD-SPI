@@ -1,361 +1,440 @@
-// ESP-IDF FreeRTOS app for ESP32-S3 + 4" ILI9488 SPI LCD + XPT2046 touch (basic demo)
-// Adjust the GPIO mappings below to match your wiring.
+/*
+ * SPDX-FileCopyrightText: 2022 atanisoft (github.com/atanisoft)
+ *
+ * SPDX-License-Identifier: MIT
+ */
 
+#include <driver/gpio.h>
+#include <driver/ledc.h>
+#include <driver/spi_master.h>
+#include <esp_err.h>
+#include <esp_freertos_hooks.h>
+#include <esp_log.h>
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_vendor.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_lcd_ili9488.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <lvgl.h>
 #include <stdio.h>
-#include <string.h>
-#include <inttypes.h>
+#include "sdkconfig.h"
 
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+// Uncomment the following line to enable using double buffering of LVGL color
+// data.
+// #define USE_DOUBLE_BUFFERING 1
 
-#include "esp_log.h"
-#include "esp_err.h"
+// Uncomment to enable GPIO pin test mode (slow 1Hz toggle for verification)
+// #define GPIO_TEST_MODE 1
 
-#include "driver/gpio.h"
-#include "driver/spi_master.h"
+static const char *TAG = "main";
 
-#include "esp_heap_caps.h"
+static const int DISPLAY_HORIZONTAL_PIXELS = 320;
+static const int DISPLAY_VERTICAL_PIXELS = 480;
+static const int DISPLAY_COMMAND_BITS = 8;
+static const int DISPLAY_PARAMETER_BITS = 8;
+// static const unsigned int DISPLAY_REFRESH_HZ = 2000000;  // 2 MHz - safe for breadboard
+static const unsigned int DISPLAY_REFRESH_HZ = 10000000;  // 10 MHz - safe for breadboard
+static const int DISPLAY_SPI_QUEUE_LEN = 10;
+static const int SPI_MAX_TRANSFER_SIZE = 32768;
 
-#include "esp_lcd_panel_io.h"
-#include "esp_lcd_panel_ops.h"
-#include "esp_lcd_panel_vendor.h"
-#include "esp_lcd_ili9488.h"  // atanisoft ILI9488 driver
-
-// ----------------------
-// Adjustable parameters
-// ----------------------
-// Display resolution (landscape)
-#define LCD_H_RES              480
-#define LCD_V_RES              320
-
-// SPI host selection
-#define LCD_SPI_HOST           SPI2_HOST    // Use SPI2 for LCD
-#define TOUCH_SPI_HOST         SPI3_HOST    // Use SPI3 for touch (can share SPI2 if wired accordingly)
-
-// LCD SPI pins (4-wire SPI: CS, SCL, MOSI, D/C)
-// Note: MISO/SDO is optional for display; set to -1 if not connected.
-#define LCD_PIN_CS             10
-#define LCD_PIN_SCK            12
-#define LCD_PIN_MOSI           11
-#define LCD_PIN_MISO           -1   // set to -1 if not wired (most setups don't need display MISO)
-#define LCD_PIN_DC             9
-#define LCD_PIN_RST            8
-#define LCD_PIN_BL             7    // Backlight enable (active-high)
-
-// Touch controller (likely XPT2046) SPI pins
-// If your panel shares SPI lines with LCD, set TOUCH_* pins to the same SCK/MOSI/MISO and keep TOUCH_SPI_HOST = LCD_SPI_HOST
-#define TOUCH_PIN_CS           3
-#define TOUCH_PIN_SCK          6
-#define TOUCH_PIN_MOSI         4
-#define TOUCH_PIN_MISO         5
-#define TOUCH_PIN_IRQ          2    // Active-low IRQ from touch controller
-
-// SPI clock speeds
-#define LCD_SPI_CLK_HZ         (2 * 1000 * 1000)   // Reduced to 2 MHz for maximum compatibility
-#define TOUCH_SPI_CLK_HZ       (2 * 1000 * 1000)   // 2 MHz for XPT2046
-
-// DMA transfer chunking (lines per transfer)
-#define DRAW_LINES             40
-
-static const char *TAG = "lcd_touch_demo";
-
-// Handles
-static esp_lcd_panel_handle_t s_panel = NULL;
-static spi_device_handle_t s_touch_dev = NULL;
-// Color space selection for atanisoft driver: 0 = RGB, 1 = BGR
-#ifndef ILI9488_COLOR_SPACE_RGB
-#define ILI9488_COLOR_SPACE_RGB 0
+#if CONFIG_IDF_TARGET_ESP32S3
+// Using safe GPIO pins for ESP32-S3 (avoiding strapping pins and flash pins)
+static const gpio_num_t SPI_CLOCK = GPIO_NUM_12;      // SCK - safe pin
+static const gpio_num_t SPI_MOSI = GPIO_NUM_11;       // MOSI - safe pin
+static const gpio_num_t SPI_MISO = GPIO_NUM_13;       // MISO - safe pin
+static const gpio_num_t TFT_CS = GPIO_NUM_10;         // CS - safe pin
+static const gpio_num_t TFT_RESET = GPIO_NUM_9;       // RST - safe pin (was 46, which might not exist)
+static const gpio_num_t TFT_DC = GPIO_NUM_8;          // DC - safe pin
+static const gpio_num_t TFT_BACKLIGHT = GPIO_NUM_7;   // BL - safe pin
+#elif CONFIG_IDF_TARGET_ESP32
+static const gpio_num_t SPI_CLOCK = GPIO_NUM_14;
+static const gpio_num_t SPI_MOSI = GPIO_NUM_15;
+static const gpio_num_t SPI_MISO = GPIO_NUM_2;
+static const gpio_num_t TFT_CS = GPIO_NUM_16;
+static const gpio_num_t TFT_RESET = GPIO_NUM_NC;
+static const gpio_num_t TFT_DC = GPIO_NUM_17;
+static const gpio_num_t TFT_BACKLIGHT = GPIO_NUM_18;
+#else
+#error Unsure which GPIO to use for SPI/TFT, please update code accordingly.
 #endif
+static const lcd_rgb_element_order_t TFT_COLOR_MODE = LCD_RGB_ELEMENT_ORDER_BGR;
 
-// ----------------------
-// Utility: Backlight
-// ----------------------
-static void backlight_init_and_on(void)
+// Default to 25 lines of color data
+static const size_t LV_BUFFER_SIZE = DISPLAY_HORIZONTAL_PIXELS * 25;
+static const int LVGL_UPDATE_PERIOD_MS = 5;
+
+static const ledc_mode_t BACKLIGHT_LEDC_MODE = LEDC_LOW_SPEED_MODE;
+static const ledc_channel_t BACKLIGHT_LEDC_CHANNEL = LEDC_CHANNEL_0;
+static const ledc_timer_t BACKLIGHT_LEDC_TIMER = LEDC_TIMER_1;
+static const ledc_timer_bit_t BACKLIGHT_LEDC_TIMER_RESOLUTION = LEDC_TIMER_10_BIT;
+static const uint32_t BACKLIGHT_LEDC_FRQUENCY = 5000;
+
+static esp_lcd_panel_io_handle_t lcd_io_handle = NULL;
+static esp_lcd_panel_handle_t lcd_handle = NULL;
+static lv_disp_draw_buf_t lv_disp_buf;
+static lv_disp_drv_t lv_disp_drv;
+static lv_disp_t *lv_display = NULL;
+static lv_color_t *lv_buf_1 = NULL;
+static lv_color_t *lv_buf_2 = NULL;
+static lv_obj_t *meter = NULL;
+static lv_style_t style_screen;
+
+static void update_meter_value(void *indic, int32_t v)
 {
-	gpio_config_t io = {
-		.pin_bit_mask = 1ULL << LCD_PIN_BL,
-		.mode = GPIO_MODE_OUTPUT,
-		.pull_down_en = GPIO_PULLDOWN_DISABLE,
-		.pull_up_en = GPIO_PULLUP_DISABLE,
-		.intr_type = GPIO_INTR_DISABLE
-	};
-	ESP_ERROR_CHECK(gpio_config(&io));
-	ESP_ERROR_CHECK(gpio_set_level(LCD_PIN_BL, 1));
+    lv_meter_set_indicator_end_value(meter, indic, v);
 }
 
-// ----------------------
-// LCD init (ILI9488 via esp_lcd)
-// ----------------------
-static void lcd_init(void)
+static bool notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io,
+    esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
 {
-	ESP_LOGI(TAG, "LCD init: starting (SPI %d Hz)", LCD_SPI_CLK_HZ);
-	// Turn on backlight first so you can see it's powered
-	backlight_init_and_on();
-
-	// SPI bus for LCD
-	spi_bus_config_t buscfg = {
-		.mosi_io_num = LCD_PIN_MOSI,
-		.miso_io_num = LCD_PIN_MISO,
-		.sclk_io_num = LCD_PIN_SCK,
-		.quadwp_io_num = -1,
-		.quadhd_io_num = -1,
-		.max_transfer_sz = LCD_H_RES * DRAW_LINES * 3 + 16, // 18bpp = 3 bytes/pixel
-		.flags = SPICOMMON_BUSFLAG_MASTER
-	};
-	ESP_ERROR_CHECK(spi_bus_initialize(LCD_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
-
-	// Create panel IO handle (SPI 4-wire)
-	esp_lcd_panel_io_handle_t io_handle = NULL;
-	const esp_lcd_panel_io_spi_config_t io_config = {
-		.cs_gpio_num = LCD_PIN_CS,
-		.dc_gpio_num = LCD_PIN_DC,
-		.spi_mode = 0,
-		.pclk_hz = LCD_SPI_CLK_HZ,
-		.trans_queue_depth = 1, // keep synchronous during bring-up
-		.lcd_cmd_bits = 8,
-		.lcd_param_bits = 8,
-		.flags = {
-			.dc_low_on_data = 0,
-			.octal_mode = 0,
-		},
-	};
-	ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(LCD_SPI_HOST, &io_config, &io_handle));
-
-	// Create the ILI9488 panel using atanisoft driver
-	const esp_lcd_panel_dev_config_t panel_config = {
-		.reset_gpio_num = LCD_PIN_RST,
-		.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
-		.bits_per_pixel = 18, // Required by atanisoft ILI9488 SPI driver
-	};
-	
-	// atanisoft driver signature: (io, panel_config, buffer_size_bytes, ret_panel)
-	size_t conv_buf_size = LCD_H_RES * DRAW_LINES * 3; // one chunk of 18bpp pixels
-	ESP_ERROR_CHECK(esp_lcd_new_panel_ili9488(io_handle, &panel_config, conv_buf_size, &s_panel));
-
-	ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
-	ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
-
-	// Start with no rotation/mirror to test baseline
-	ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(s_panel, false));
-	ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, false, false));
-
-	// Orientation: landscape, adjust mirroring as needed
-	// Some panels need mirroring to align X/Y with your physical orientation.
-	// Uncomment/tune if your image looks rotated/mirrored.
-	// ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, true, false));
-
-	// Turn on display
-	ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
-	ESP_LOGI(TAG, "LCD init: done");
+    lv_disp_drv_t *disp_driver = (lv_disp_drv_t *)user_ctx;
+    lv_disp_flush_ready(disp_driver);
+    return false;
 }
 
-// ----------------------
-// Simple helpers
-// ----------------------
-static inline void rgb565_to_rgb888(uint16_t c565, uint8_t *r8, uint8_t *g8, uint8_t *b8)
+static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
-    uint8_t r5 = (c565 >> 11) & 0x1F;
-    uint8_t g6 = (c565 >> 5) & 0x3F;
-    uint8_t b5 = (c565 >> 0) & 0x1F;
-    *r8 = (uint8_t)((r5 * 255 + 15) / 31);
-    *g8 = (uint8_t)((g6 * 255 + 31) / 63);
-    *b8 = (uint8_t)((b5 * 255 + 15) / 31);
+    esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t) drv->user_data;
+
+    int offsetx1 = area->x1;
+    int offsetx2 = area->x2;
+    int offsety1 = area->y1;
+    int offsety2 = area->y2;
+    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
 }
 
-// ----------------------
-// Simple drawing helper
-// ----------------------
-static void draw_color_bars(void)
+static void IRAM_ATTR lvgl_tick_cb(void *param)
 {
-	// DMA-capable buffer for 18bpp (3 bytes/pixel)
-	uint8_t *line_buf = (uint8_t *)heap_caps_malloc(LCD_H_RES * DRAW_LINES * 3, MALLOC_CAP_DMA);
-	if (!line_buf) {
-		ESP_LOGE(TAG, "Failed to allocate line buffer");
-		return;
-	}
-
-	// Create 6 horizontal color bars across the screen height
-	const uint16_t colors[6] = {
-		0xF800, // Red
-		0x07E0, // Green
-		0x001F, // Blue
-		0xFFE0, // Yellow
-		0xF81F, // Magenta
-		0x07FF  // Cyan
-	};
-
-	for (int y = 0; y < LCD_V_RES; y += DRAW_LINES) {
-		int lines = (y + DRAW_LINES <= LCD_V_RES) ? DRAW_LINES : (LCD_V_RES - y);
-
-		// Choose color based on vertical region
-		int region = (y * 6) / LCD_V_RES;
-		uint16_t color = colors[region];
-		uint8_t r8, g8, b8;
-		rgb565_to_rgb888(color, &r8, &g8, &b8);
-		for (int i = 0; i < LCD_H_RES * lines; ++i) {
-			int idx = i * 3;
-			line_buf[idx + 0] = r8;
-			line_buf[idx + 1] = g8;
-			line_buf[idx + 2] = b8;
-		}
-
-		// Draw chunk
-		ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_H_RES, y + lines, line_buf));
-	}
-
-	heap_caps_free(line_buf);
+	lv_tick_inc(LVGL_UPDATE_PERIOD_MS);
 }
 
-// ----------------------
-// Display task
-// ----------------------
-static void display_task(void *arg)
+static void display_brightness_init(void)
 {
-	lcd_init();
+    const ledc_channel_config_t LCD_backlight_channel =
+    {
+        .gpio_num = TFT_BACKLIGHT,
+        .speed_mode = BACKLIGHT_LEDC_MODE,
+        .channel = BACKLIGHT_LEDC_CHANNEL,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = BACKLIGHT_LEDC_TIMER,
+        .duty = 0,
+        .hpoint = 0,
+        .flags = 
+        {
+            .output_invert = 0
+        }
+    };
+    const ledc_timer_config_t LCD_backlight_timer =
+    {
+        .speed_mode = BACKLIGHT_LEDC_MODE,
+        .duty_resolution = BACKLIGHT_LEDC_TIMER_RESOLUTION,
+        .timer_num = BACKLIGHT_LEDC_TIMER,
+        .freq_hz = BACKLIGHT_LEDC_FRQUENCY,
+        .clk_cfg = LEDC_AUTO_CLK
+    };
+    ESP_LOGI(TAG, "Initializing LEDC for backlight pin: %d", TFT_BACKLIGHT);
 
-	// Fill screen with solid white first as a simple test
-	ESP_LOGI(TAG, "Drawing solid WHITE test pattern...");
-	uint8_t *white_buf = (uint8_t *)heap_caps_malloc(LCD_H_RES * 10 * 3, MALLOC_CAP_DMA);
-	if (white_buf) {
-		memset(white_buf, 0xFF, LCD_H_RES * 10 * 3); // All white (RGB 255,255,255)
-		for (int y = 0; y < LCD_V_RES; y += 10) {
-			int lines = (y + 10 <= LCD_V_RES) ? 10 : (LCD_V_RES - y);
-			ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_H_RES, y + lines, white_buf));
-		}
-		heap_caps_free(white_buf);
-		ESP_LOGI(TAG, "White fill complete - screen should be bright white");
-	}
-	vTaskDelay(pdMS_TO_TICKS(3000)); // Wait 3 seconds
-
-	while (1) {
-		draw_color_bars();
-		vTaskDelay(pdMS_TO_TICKS(1500));
-
-		// Simple gradient demo (convert to 24-bit RGB for 18bpp panel)
-		uint8_t *buf = (uint8_t *)heap_caps_malloc(LCD_H_RES * DRAW_LINES * 3, MALLOC_CAP_DMA);
-		if (!buf) {
-			vTaskDelay(pdMS_TO_TICKS(2000));
-			continue;
-		}
-		for (int y = 0; y < LCD_V_RES; y += DRAW_LINES) {
-			int lines = (y + DRAW_LINES <= LCD_V_RES) ? DRAW_LINES : (LCD_V_RES - y);
-			for (int row = 0; row < lines; ++row) {
-				int yy = y + row;
-				for (int x = 0; x < LCD_H_RES; ++x) {
-					uint8_t r5 = (x * 31) / (LCD_H_RES - 1);  // 5-bit red
-					uint8_t g6 = (yy * 63) / (LCD_V_RES - 1);  // 6-bit green
-					uint8_t b5 = ((x + yy) * 31) / (LCD_H_RES + LCD_V_RES - 2); // 5-bit blue
-					uint8_t r8 = (uint8_t)((r5 * 255 + 15) / 31);
-					uint8_t g8 = (uint8_t)((g6 * 255 + 31) / 63);
-					uint8_t b8 = (uint8_t)((b5 * 255 + 15) / 31);
-					int idx = (row * LCD_H_RES + x) * 3;
-					buf[idx + 0] = r8;
-					buf[idx + 1] = g8;
-					buf[idx + 2] = b8;
-				}
-			}
-			ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_H_RES, y + lines, buf));
-		}
-		heap_caps_free(buf);
-		vTaskDelay(pdMS_TO_TICKS(1500));
-	}
+    ESP_ERROR_CHECK(ledc_timer_config(&LCD_backlight_timer));
+    ESP_ERROR_CHECK(ledc_channel_config(&LCD_backlight_channel));
 }
 
-// ----------------------
-// Touch: XPT2046 basic reader
-// ----------------------
-static esp_err_t touch_init(void)
+void display_brightness_set(int brightness_percentage)
 {
-	// IRQ pin as input pull-up
-	gpio_config_t irq_io = {
-		.pin_bit_mask = 1ULL << TOUCH_PIN_IRQ,
-		.mode = GPIO_MODE_INPUT,
-		.pull_up_en = GPIO_PULLUP_ENABLE,
-		.pull_down_en = GPIO_PULLDOWN_DISABLE,
-		.intr_type = GPIO_INTR_DISABLE,
-	};
-	ESP_ERROR_CHECK(gpio_config(&irq_io));
+    if (brightness_percentage > 100)
+    {
+        brightness_percentage = 100;
+    }    
+    else if (brightness_percentage < 0)
+    {
+        brightness_percentage = 0;
+    }
+    ESP_LOGI(TAG, "Setting backlight to %d%%", brightness_percentage);
 
-	// SPI bus for touch (can be same as LCD if wired so)
-	spi_bus_config_t buscfg = {
-		.mosi_io_num = TOUCH_PIN_MOSI,
-		.miso_io_num = TOUCH_PIN_MISO,
-		.sclk_io_num = TOUCH_PIN_SCK,
-		.quadwp_io_num = -1,
-		.quadhd_io_num = -1,
-		.max_transfer_sz = 3, // 3 bytes per transaction
-		.flags = SPICOMMON_BUSFLAG_MASTER
-	};
-
-	esp_err_t err = spi_bus_initialize(TOUCH_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO);
-	if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) { // INVALID_STATE if already initialized (e.g., sharing bus)
-		return err;
-	}
-
-	spi_device_interface_config_t devcfg = {
-		.mode = 0,
-		.clock_speed_hz = TOUCH_SPI_CLK_HZ,
-		.spics_io_num = TOUCH_PIN_CS,
-		.queue_size = 1,
-		.flags = 0,
-	};
-	return spi_bus_add_device(TOUCH_SPI_HOST, &devcfg, &s_touch_dev);
+    // LEDC resolution set to 10bits, thus: 100% = 1023
+    uint32_t duty_cycle = (1023 * brightness_percentage) / 100;
+    ESP_ERROR_CHECK(ledc_set_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL, duty_cycle));
+    ESP_ERROR_CHECK(ledc_update_duty(BACKLIGHT_LEDC_MODE, BACKLIGHT_LEDC_CHANNEL));
 }
 
-static uint16_t xpt2046_read_channel(uint8_t cmd)
+void initialize_spi()
 {
-	// Transaction: send cmd, read 12-bit result across next 2 bytes
-	uint8_t tx[3] = {cmd, 0x00, 0x00};
-	uint8_t rx[3] = {0};
-	spi_transaction_t t = {
-		.length = 8 * sizeof(tx),
-		.tx_buffer = tx,
-		.rxlength = 8 * sizeof(rx),
-		.rx_buffer = rx,
-	};
-	esp_err_t err = spi_device_transmit(s_touch_dev, &t);
-	if (err != ESP_OK) return 0;
-	// 12-bit data is left-aligned in rx[1:2]; shift to 12-bit right-aligned
-	uint16_t val = ((uint16_t)rx[1] << 8) | rx[2];
-	val >>= 3;
-	return val & 0x0FFF;
+    ESP_LOGI(TAG, "Initializing SPI bus (MOSI:%d, MISO:%d, CLK:%d)",
+             SPI_MOSI, SPI_MISO, SPI_CLOCK);
+    spi_bus_config_t bus =
+    {
+        .mosi_io_num = SPI_MOSI,
+        .miso_io_num = SPI_MISO,
+        .sclk_io_num = SPI_CLOCK,
+        .quadwp_io_num = GPIO_NUM_NC,
+        .quadhd_io_num = GPIO_NUM_NC,
+        .data4_io_num = GPIO_NUM_NC,
+        .data5_io_num = GPIO_NUM_NC,
+        .data6_io_num = GPIO_NUM_NC,
+        .data7_io_num = GPIO_NUM_NC,
+        .max_transfer_sz = SPI_MAX_TRANSFER_SIZE,
+        .flags = SPICOMMON_BUSFLAG_SCLK | SPICOMMON_BUSFLAG_MISO |
+                 SPICOMMON_BUSFLAG_MOSI | SPICOMMON_BUSFLAG_MASTER,
+        .intr_flags = ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM
+    };
+
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO));
 }
 
-static void touch_task(void *arg)
+void initialize_display()
 {
-	if (touch_init() != ESP_OK) {
-		ESP_LOGE(TAG, "Touch init failed");
-		vTaskDelete(NULL);
-		return;
-	}
+    ESP_LOGI(TAG, "Starting display initialization...");
+    
+    const esp_lcd_panel_io_spi_config_t io_config = 
+    {
+        .cs_gpio_num = TFT_CS,
+        .dc_gpio_num = TFT_DC,
+        .spi_mode = 0,
+        .pclk_hz = DISPLAY_REFRESH_HZ,
+        .trans_queue_depth = DISPLAY_SPI_QUEUE_LEN,
+        .on_color_trans_done = notify_lvgl_flush_ready,
+        .user_ctx = &lv_disp_drv,
+        .lcd_cmd_bits = DISPLAY_COMMAND_BITS,
+        .lcd_param_bits = DISPLAY_PARAMETER_BITS,
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5,4,0)
+        .cs_ena_pretrans = 0,
+        .cs_ena_posttrans = 0,
+#endif
+        .flags =
+        {
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0)
+            .dc_as_cmd_phase = 0,
+            .dc_low_on_data = 0,
+            .octal_mode = 0,
+            .lsb_first = 0
+#else
+            .dc_low_on_data = 0,
+            .octal_mode = 0,
+            .sio_mode = 0,
+            .lsb_first = 0,
+            .cs_high_active = 0
+#endif
+        }
+    };
 
-	// XPT2046 command bytes (12-bit, differential mode)
-	const uint8_t CMD_X = 0xD0; // 1101 0000: Start(1) + A2..A0(101=X) + 12-bit + differential
-	const uint8_t CMD_Y = 0x90; // 1001 0000: A2..A0(001=Y)
+    const esp_lcd_panel_dev_config_t lcd_config = 
+    {
+        .reset_gpio_num = TFT_RESET,
+        .color_space = TFT_COLOR_MODE,
+        .bits_per_pixel = 18,
+        .flags =
+        {
+            .reset_active_high = 0
+        },
+        .vendor_config = NULL
+    };
 
-	while (1) {
-		int irq = gpio_get_level(TOUCH_PIN_IRQ);
-		if (irq == 0) { // touched
-			// Read several samples and average
-			const int samples = 5;
-			uint32_t sum_x = 0, sum_y = 0;
-			for (int i = 0; i < samples; ++i) {
-				uint16_t x = xpt2046_read_channel(CMD_X);
-				uint16_t y = xpt2046_read_channel(CMD_Y);
-				sum_x += x;
-				sum_y += y;
-			}
-			uint16_t avg_x = sum_x / samples;
-			uint16_t avg_y = sum_y / samples;
-			ESP_LOGI(TAG, "Touch raw: X=%u Y=%u (IRQ=0)", avg_x, avg_y);
-		}
-		vTaskDelay(pdMS_TO_TICKS(20));
-	}
+    ESP_LOGI(TAG, "Creating panel IO...");
+    ESP_ERROR_CHECK(
+        esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST, &io_config, &lcd_io_handle)); 
+
+    ESP_LOGI(TAG, "Creating ILI9488 panel...");
+    ESP_ERROR_CHECK(esp_lcd_new_panel_ili9488(lcd_io_handle, &lcd_config, LV_BUFFER_SIZE, &lcd_handle));
+
+    ESP_LOGI(TAG, "Resetting panel...");
+    ESP_ERROR_CHECK(esp_lcd_panel_reset(lcd_handle));
+    
+    ESP_LOGI(TAG, "Initializing panel...");
+    ESP_ERROR_CHECK(esp_lcd_panel_init(lcd_handle));
+    
+    ESP_LOGI(TAG, "Configuring panel orientation and color...");
+    ESP_ERROR_CHECK(esp_lcd_panel_invert_color(lcd_handle, false));
+    ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(lcd_handle, false));
+    ESP_ERROR_CHECK(esp_lcd_panel_mirror(lcd_handle, true, false));
+    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(lcd_handle, 0, 0));
+    
+    ESP_LOGI(TAG, "Turning display ON...");
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0)
+    ESP_ERROR_CHECK(esp_lcd_panel_disp_off(lcd_handle, false));
+#else
+    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(lcd_handle, true));
+#endif
+    ESP_LOGI(TAG, "Display initialization complete!");
 }
 
-void app_main(void)
+void initialize_lvgl()
 {
-	// Create tasks
-	xTaskCreate(display_task, "display_task", 4096, NULL, 5, NULL);
-	xTaskCreate(touch_task, "touch_task", 4096, NULL, 4, NULL);
+    ESP_LOGI(TAG, "Initializing LVGL");
+    lv_init();
+    ESP_LOGI(TAG, "Allocating %zu bytes for LVGL buffer", LV_BUFFER_SIZE * sizeof(lv_color_t));
+    lv_buf_1 = (lv_color_t *)heap_caps_malloc(LV_BUFFER_SIZE * sizeof(lv_color_t), MALLOC_CAP_DMA);
+#if USE_DOUBLE_BUFFERING
+    ESP_LOGI(TAG, "Allocating %zu bytes for second LVGL buffer", LV_BUFFER_SIZE * sizeof(lv_color_t));
+    lv_buf_2 = (lv_color_t *)heap_caps_malloc(LV_BUFFER_SIZE * sizeof(lv_color_t), MALLOC_CAP_DMA);
+#endif
+    ESP_LOGI(TAG, "Creating LVLG display buffer");
+    lv_disp_draw_buf_init(&lv_disp_buf, lv_buf_1, lv_buf_2, LV_BUFFER_SIZE);
+
+    ESP_LOGI(TAG, "Initializing %dx%d display", DISPLAY_HORIZONTAL_PIXELS, DISPLAY_VERTICAL_PIXELS);
+    lv_disp_drv_init(&lv_disp_drv);
+    lv_disp_drv.hor_res = DISPLAY_HORIZONTAL_PIXELS;
+    lv_disp_drv.ver_res = DISPLAY_VERTICAL_PIXELS;
+    lv_disp_drv.flush_cb = lvgl_flush_cb;
+    lv_disp_drv.draw_buf = &lv_disp_buf;
+    lv_disp_drv.user_data = lcd_handle;
+    lv_display = lv_disp_drv_register(&lv_disp_drv);
+
+    ESP_LOGI(TAG, "Creating LVGL tick timer");
+    const esp_timer_create_args_t lvgl_tick_timer_args =
+    {
+        .callback = &lvgl_tick_cb,
+        .name = "lvgl_tick"
+    };
+    esp_timer_handle_t lvgl_tick_timer = NULL;
+    ESP_ERROR_CHECK(esp_timer_create(&lvgl_tick_timer_args, &lvgl_tick_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(lvgl_tick_timer, LVGL_UPDATE_PERIOD_MS * 1000));
+}
+
+void create_demo_ui()
+{
+    lv_obj_t *scr = lv_disp_get_scr_act(NULL);
+
+    // Set the background color of the display to black.
+    lv_style_init(&style_screen);
+    lv_style_set_bg_color(&style_screen, lv_color_black());
+    lv_obj_add_style(lv_scr_act(), &style_screen, LV_STATE_DEFAULT);
+
+    // Create a meter which can be animated.
+    meter = lv_meter_create(scr);
+    lv_obj_center(meter);
+    lv_obj_set_size(meter, 200, 200);
+
+    // Add a scale first
+    lv_meter_scale_t *scale = lv_meter_add_scale(meter);
+    lv_meter_set_scale_ticks(meter, scale, 41, 2, 10, lv_palette_main(LV_PALETTE_GREY));
+    lv_meter_set_scale_major_ticks(meter, scale, 8, 4, 15, lv_color_black(), 10);
+
+    lv_meter_indicator_t *indic;
+
+    // Add a blue arc to the start
+    indic = lv_meter_add_arc(meter, scale, 3, lv_palette_main(LV_PALETTE_BLUE), 0);
+    lv_meter_set_indicator_start_value(meter, indic, 0);
+    lv_meter_set_indicator_end_value(meter, indic, 20);
+
+    // Make the tick lines blue at the start of the scale
+    indic = lv_meter_add_scale_lines(meter, scale, lv_palette_main(LV_PALETTE_BLUE), lv_palette_main(LV_PALETTE_BLUE), false, 0);
+    lv_meter_set_indicator_start_value(meter, indic, 0);
+    lv_meter_set_indicator_end_value(meter, indic, 20);
+
+    // Add a red arc to the end
+    indic = lv_meter_add_arc(meter, scale, 3, lv_palette_main(LV_PALETTE_RED), 0);
+    lv_meter_set_indicator_start_value(meter, indic, 80);
+    lv_meter_set_indicator_end_value(meter, indic, 100);
+
+    // Make the tick lines red at the end of the scale
+    indic = lv_meter_add_scale_lines(meter, scale, lv_palette_main(LV_PALETTE_RED), lv_palette_main(LV_PALETTE_RED), false, 0);
+    lv_meter_set_indicator_start_value(meter, indic, 80);
+    lv_meter_set_indicator_end_value(meter, indic, 100);
+
+    // Add a needle line indicator
+    indic = lv_meter_add_needle_line(meter, scale, 4, lv_palette_main(LV_PALETTE_GREY), -10);
+
+    // Create an animation to set the value
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_exec_cb(&a, update_meter_value);
+    lv_anim_set_var(&a, indic);
+    lv_anim_set_values(&a, 0, 100);
+    lv_anim_set_time(&a, 2000);
+    lv_anim_set_repeat_delay(&a, 100);
+    lv_anim_set_playback_time(&a, 500);
+    lv_anim_set_playback_delay(&a, 100);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&a);
+}
+
+void app_main()
+{
+#ifdef GPIO_TEST_MODE
+    // ===== GPIO PIN TEST MODE =====
+    ESP_LOGI(TAG, "=== GPIO PIN TEST MODE ===");
+    ESP_LOGI(TAG, "Testing individual pins before SPI...");
+    
+    // Configure backlight pin first to identify it
+    display_brightness_init();
+    ESP_LOGI(TAG, "Backlight PWM is on GPIO %d at 5kHz - you should see this on your scope", TFT_BACKLIGHT);
+    display_brightness_set(50);
+    
+    vTaskDelay(pdMS_TO_TICKS(3000));  // Wait 3 seconds
+    
+    ESP_LOGI(TAG, "Now turning OFF backlight...");
+    display_brightness_set(0);
+    
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    
+    // Simple GPIO toggle test on SPI pins BEFORE initializing SPI
+    ESP_LOGI(TAG, "=== Testing CLK pin (GPIO %d) - toggling at 1 Hz ===", SPI_CLOCK);
+    ESP_LOGI(TAG, "You should see 1 Hz square wave on GPIO %d", SPI_CLOCK);
+    
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << SPI_CLOCK),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    gpio_config(&io_conf);
+    
+    // Toggle CLK pin at 1 Hz for easy identification
+    for (int i = 0; i < 10; i++) {
+        gpio_set_level(SPI_CLOCK, 1);
+        ESP_LOGI(TAG, "CLK (GPIO %d) = HIGH", SPI_CLOCK);
+        vTaskDelay(pdMS_TO_TICKS(500));
+        
+        gpio_set_level(SPI_CLOCK, 0);
+        ESP_LOGI(TAG, "CLK (GPIO %d) = LOW", SPI_CLOCK);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    
+    ESP_LOGI(TAG, "=== Testing MOSI pin (GPIO %d) - toggling at 1 Hz ===", SPI_MOSI);
+    ESP_LOGI(TAG, "You should see 1 Hz square wave on GPIO %d", SPI_MOSI);
+    
+    io_conf.pin_bit_mask = (1ULL << SPI_MOSI);
+    gpio_config(&io_conf);
+    
+    // Toggle MOSI pin at 1 Hz for easy identification
+    for (int i = 0; i < 10; i++) {
+        gpio_set_level(SPI_MOSI, 1);
+        ESP_LOGI(TAG, "MOSI (GPIO %d) = HIGH", SPI_MOSI);
+        vTaskDelay(pdMS_TO_TICKS(500));
+        
+        gpio_set_level(SPI_MOSI, 0);
+        ESP_LOGI(TAG, "MOSI (GPIO %d) = LOW", SPI_MOSI);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    
+    ESP_LOGI(TAG, "Pin test complete! Check if you measured the right signals.");
+    ESP_LOGI(TAG, "Expected: Backlight=GPIO%d (5kHz), CLK=GPIO%d (1Hz), MOSI=GPIO%d (1Hz)", 
+             TFT_BACKLIGHT, SPI_CLOCK, SPI_MOSI);
+    
+    while(1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+#else
+    // ===== NORMAL SPI DISPLAY MODE =====
+    ESP_LOGI(TAG, "=== SPI Display Test Mode ===");
+    ESP_LOGI(TAG, "Initializing display with LVGL demo...");
+    
+    display_brightness_init();
+    display_brightness_set(0);
+    initialize_spi();
+    initialize_display();
+    initialize_lvgl();
+    create_demo_ui();
+    display_brightness_set(75);
+
+    ESP_LOGI(TAG, "Display initialized! You should see animated meter on screen.");
+    
+    while (1)
+    {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        lv_timer_handler();
+    }
+#endif
 }
